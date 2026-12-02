@@ -16,6 +16,7 @@ from privtmp import private_tempdir
 from pve_prep.catalog import releases_for
 from pve_prep.download import (
     DownloadError,
+    _CHECKSUM_MISMATCH_ATTEMPTS,
     cache_may_be_cleared,
     clear_cache,
     convert,
@@ -378,7 +379,10 @@ class CloudLinuxFetchTests(unittest.TestCase):
 
             dest.unlink()
 
+            streams.clear()
+
             def bad_stream(url: str, dest: Path) -> None:
+                streams.append(url)
                 dest.write_bytes(b"nope")
 
             with (
@@ -386,10 +390,132 @@ class CloudLinuxFetchTests(unittest.TestCase):
                 mock.patch("pve_prep.download._stream", bad_stream),
                 redirect_stdout(StringIO()),
             ):
-                with self.assertRaises(DownloadError):
+                with self.assertRaises(DownloadError) as caught:
                     fetch_verified(spec, cache)
+            self.assertEqual(len(streams), _CHECKSUM_MISMATCH_ATTEMPTS)
+            message = str(caught.exception)
+            self.assertIn("downloaded image checksum mismatch", message)
+            self.assertIn("got ", message)
+            self.assertIn("expected ", message)
             self.assertEqual(list(cache.glob("*.partial")), [])
             self.assertFalse(dest.exists())
+
+
+class ChecksumRetryTests(unittest.TestCase):
+    def test_mismatch_retries_then_succeeds(self) -> None:
+        payload = b"good-bytes"
+        digest = hashlib.sha256(payload).hexdigest()
+        filename = "AlmaLinux-9-GenericCloud-latest.x86_64.qcow2"
+        checksum = f"SHA256 ({filename}) = {digest}\n"
+        spec = _by_release("alma", "9")
+        streams: list[str] = []
+
+        def read_text(url: str) -> str:
+            self.assertEqual(url, spec.checksum_url)
+            return checksum
+
+        def stream(url: str, dest: Path) -> None:
+            streams.append(url)
+            if len(streams) < 3:
+                dest.write_bytes(b"corrupt")
+            else:
+                dest.write_bytes(payload)
+
+        with private_tempdir() as tmp:
+            cache = Path(tmp) / "cache"
+            with (
+                mock.patch("pve_prep.download._read_text", read_text),
+                mock.patch("pve_prep.download._stream", stream),
+                redirect_stdout(StringIO()) as buffer,
+            ):
+                dest = fetch_verified(spec, cache)
+            self.assertEqual(len(streams), 3)
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertIn("local checksum mismatch", buffer.getvalue())
+
+    def test_mismatch_exhausts_attempts_and_names_local_bytes(self) -> None:
+        digest = hashlib.sha256(b"wanted").hexdigest()
+        filename = "AlmaLinux-9-GenericCloud-latest.x86_64.qcow2"
+        checksum = f"SHA256 ({filename}) = {digest}\n"
+        spec = _by_release("alma", "9")
+        streams: list[str] = []
+
+        def read_text(url: str) -> str:
+            return checksum
+
+        def stream(url: str, dest: Path) -> None:
+            streams.append(url)
+            dest.write_bytes(b"bad")
+
+        with private_tempdir() as tmp:
+            cache = Path(tmp) / "cache"
+            with (
+                mock.patch("pve_prep.download._read_text", read_text),
+                mock.patch("pve_prep.download._stream", stream),
+                redirect_stdout(StringIO()),
+            ):
+                with self.assertRaises(DownloadError) as caught:
+                    fetch_verified(spec, cache)
+            self.assertEqual(len(streams), _CHECKSUM_MISMATCH_ATTEMPTS)
+            message = str(caught.exception)
+            self.assertIn("downloaded image checksum mismatch", message)
+            self.assertIn(filename, message)
+            self.assertNotIn("published checksum missing", message)
+            self.assertNotIn("published checksum file unreadable", message)
+            self.assertEqual(list(cache.glob("*.partial")), [])
+
+    def test_missing_published_checksum_is_not_a_local_mismatch(self) -> None:
+        filename = "AlmaLinux-9-GenericCloud-latest.x86_64.qcow2"
+        checksum = f"SHA256 (other-file.qcow2) = {'ab' * 32}\n"
+        spec = _by_release("alma", "9")
+        streams: list[str] = []
+
+        def read_text(url: str) -> str:
+            return checksum
+
+        def stream(url: str, dest: Path) -> None:
+            streams.append(url)
+            dest.write_bytes(b"unused")
+
+        with private_tempdir() as tmp:
+            cache = Path(tmp) / "cache"
+            with (
+                mock.patch("pve_prep.download._read_text", read_text),
+                mock.patch("pve_prep.download._stream", stream),
+                redirect_stdout(StringIO()),
+            ):
+                with self.assertRaises(DownloadError) as caught:
+                    fetch_verified(spec, cache)
+            self.assertEqual(streams, [])
+            message = str(caught.exception)
+            self.assertIn("published checksum missing", message)
+            self.assertIn(filename, message)
+            self.assertNotIn("downloaded image checksum mismatch", message)
+
+    def test_unreadable_published_checksum_file_is_named(self) -> None:
+        spec = _by_release("alma", "9")
+        streams: list[str] = []
+
+        def read_text(url: str) -> str:
+            raise DownloadError(f"HTTP 503 for {url}", status=503)
+
+        def stream(url: str, dest: Path) -> None:
+            streams.append(url)
+
+        with private_tempdir() as tmp:
+            cache = Path(tmp) / "cache"
+            with (
+                mock.patch("pve_prep.download._read_text", read_text),
+                mock.patch("pve_prep.download._stream", stream),
+                redirect_stdout(StringIO()),
+            ):
+                with self.assertRaises(DownloadError) as caught:
+                    fetch_verified(spec, cache)
+            self.assertEqual(streams, [])
+            message = str(caught.exception)
+            self.assertIn("published checksum file unreadable", message)
+            self.assertIn(spec.checksum_url, message)
+            self.assertNotIn("downloaded image checksum mismatch", message)
 
 
 class ClearCacheTests(unittest.TestCase):
