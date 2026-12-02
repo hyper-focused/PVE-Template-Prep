@@ -338,8 +338,10 @@ def _failure_situation(record: Enrollment, exc: BaseException) -> str:
     folded = text.casefold()
     if _checksum_mismatch(exc):
         return (
-            "The downloaded image did not match its published checksum. "
-            "No changes to your existing disk image were made."
+            "The downloaded image did not match its published checksum "
+            "(local bytes; the published digest was readable). "
+            "No changes to your existing disk image were made. "
+            "Enrollment was kept so the next scheduled run can retry."
         )
     if isinstance(exc, DownloadError) or "checksum" in folded or "fetch failed" in folded or "http " in folded:
         return (
@@ -523,13 +525,15 @@ def run_unattended(
     guest's failure is printed and the rest still run. A guest whose live
     storage or boot-disk fingerprint no longer matches the record is refused
     and left alone. A downloaded image that does not match its published
-    checksum removes that record. A failed lookup or download keeps it for
-    the next run. When program is set, the weekly cron wrapper is removed if
-    no weekly or monthly enrollments remain, and a leftover monthly wrapper
-    is cleared. Returns 1 when any guest failed, otherwise 0. dry_run still
-    calls perform, with the job marked dry_run, and leaves every record
-    unchanged. A failure writes /var/log/pve-template-prep/<vmid>.log and
-    keeps that path in the sentence. The virt-customize log stays in the file.
+    checksum (after bounded re-download attempts) keeps the record so the
+    next schedule can retry; the existing disk is not touched. A failed
+    lookup or download also keeps it. When program is set, the weekly cron
+    wrapper is removed if no weekly or monthly enrollments remain, and a
+    leftover monthly wrapper is cleared. Returns 1 when any guest failed,
+    otherwise 0. dry_run still calls perform, with the job marked dry_run,
+    and leaves every record unchanged. A failure writes
+    /var/log/pve-template-prep/<vmid>.log and keeps that path in the
+    sentence. The virt-customize log stays in the file.
     """
     from pve_prep.offer import reconcile_cron_scripts
 
@@ -565,23 +569,10 @@ def run_unattended(
                     _log_text(record, exc),
                     directory=log_directory,
                 )
-                situation = _failure_situation(record, exc)
-                if _checksum_mismatch(exc) and not dry_run:
-                    try:
-                        remove_enrollment(record.vmid, directory=directory)
-                    except EnrollmentError as removal:
-                        situation += (
-                            f" Its automated update record could not be removed: {removal}"
-                        )
-                    else:
-                        situation += (
-                            " It was removed from automated updates. "
-                            "Run pve-template-prep to replace the template and enroll it again."
-                        )
                 print(
                     failure_line(
                         record,
-                        situation=situation,
+                        situation=_failure_situation(record, exc),
                         log_path=path,
                         log_error=error,
                     )

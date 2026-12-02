@@ -26,6 +26,8 @@ _CHUNK = 1024 * 1024
 _ZERO_CHUNK = bytes(_CHUNK)
 _HEADERS = {"User-Agent": f"pve-prep/{__version__}"}
 _ALG_LEN = {"256": 64, "512": 128}
+# Local digest mismatch after a finished stream: re-download this many times total.
+_CHECKSUM_MISMATCH_ATTEMPTS = 3
 _BSD = re.compile(
     r"^SHA(?:256|512)\s+\((?P<name>[^)]+)\)\s*=\s*(?P<hex>[0-9A-Fa-f]+)\s*$",
     re.IGNORECASE,
@@ -235,8 +237,16 @@ def _refuse_symlink(path: Path) -> None:
 def _checksum_for(text: str, filename: str, alg: str, url: str) -> str:
     published = parse_checksum_file(text, filename, alg)
     if not published:
-        raise DownloadError(f"no checksum for {filename} in {url}")
+        raise DownloadError(f"published checksum missing for {filename} in {url}")
     return published
+
+
+def _local_mismatch_message(filename: str, got: str, expected: str) -> str:
+    """Downloaded bytes failed the published digest. Upstream lookup already succeeded."""
+    return (
+        f"downloaded image checksum mismatch for {filename}: "
+        f"got {got} expected {expected}"
+    )
 
 
 def _dry_name(spec: ImageSpec) -> str:
@@ -257,11 +267,18 @@ def _expected_digest(spec: ImageSpec) -> tuple[str | None, str]:
     if embedded:
         want = _ALG_LEN.get(spec.checksum_alg)
         if want is None or re.fullmatch(rf"[0-9a-f]{{{want}}}", embedded) is None:
-            raise DownloadError(f"bad embedded checksum for {spec.filename or spec.url}")
+            raise DownloadError(
+                f"published catalog checksum invalid for {spec.filename or spec.url}"
+            )
         return None, embedded
     if not spec.checksum_url:
-        raise DownloadError(f"no checksum URL for {spec.url}")
-    text = _read_text(spec.checksum_url)
+        raise DownloadError(f"published checksum URL missing for {spec.url}")
+    try:
+        text = _read_text(spec.checksum_url)
+    except DownloadError as exc:
+        raise DownloadError(
+            f"published checksum file unreadable at {spec.checksum_url}: {exc}"
+        ) from exc
     digest = _checksum_for(text, spec.filename, spec.checksum_alg, spec.checksum_url)
     return text, digest
 
@@ -303,39 +320,55 @@ def fetch_verified(
 
     partial = final.with_name(final.name + ".partial")
     _refuse_symlink(partial)
+    last_mismatch: DownloadError | None = None
     try:
-        try:
-            _stream(source, partial)
-        except DownloadError as exc:
-            if exc.status != 404 or not spec.alt_url:
+        for attempt in range(_CHECKSUM_MISMATCH_ATTEMPTS):
+            try:
+                try:
+                    _stream(source, partial)
+                except DownloadError as exc:
+                    if exc.status != 404 or not spec.alt_url:
+                        raise
+                    if checksum_text is None:
+                        raise DownloadError(
+                            f"published checksum file missing for alternate "
+                            f"{spec.alt_url}"
+                        ) from exc
+                    filename = PurePosixPath(spec.alt_url).name
+                    published = _checksum_for(
+                        checksum_text,
+                        filename,
+                        spec.checksum_alg,
+                        spec.checksum_url,
+                    )
+                    partial.unlink(missing_ok=True)
+                    final = cache_dir / filename
+                    partial = final.with_name(final.name + ".partial")
+                    _refuse_symlink(final)
+                    _refuse_symlink(partial)
+                    source = spec.alt_url
+                    _stream(source, partial)
+                got = file_digest(partial, spec.checksum_alg)
+                if got == published:
+                    os.replace(partial, final)
+                    return final
+                last_mismatch = DownloadError(
+                    _local_mismatch_message(filename, got, published)
+                )
+                partial.unlink(missing_ok=True)
+                if attempt + 1 < _CHECKSUM_MISMATCH_ATTEMPTS and not quiet:
+                    print(
+                        f"retry download {filename} after local checksum mismatch "
+                        f"(attempt {attempt + 1}/{_CHECKSUM_MISMATCH_ATTEMPTS})"
+                    )
+            except DownloadError:
+                partial.unlink(missing_ok=True)
                 raise
-            if checksum_text is None:
-                raise DownloadError(
-                    f"no checksum file for alternate {spec.alt_url}"
-                ) from exc
-            filename = PurePosixPath(spec.alt_url).name
-            published = _checksum_for(
-                checksum_text,
-                filename,
-                spec.checksum_alg,
-                spec.checksum_url,
-            )
-            partial.unlink(missing_ok=True)
-            final = cache_dir / filename
-            partial = final.with_name(final.name + ".partial")
-            _refuse_symlink(final)
-            _refuse_symlink(partial)
-            _stream(spec.alt_url, partial)
-        got = file_digest(partial, spec.checksum_alg)
-        if got != published:
-            raise DownloadError(
-                f"checksum mismatch for {filename}: got {got} expected {published}"
-            )
-        os.replace(partial, final)
+        assert last_mismatch is not None
+        raise last_mismatch
     except Exception:
         partial.unlink(missing_ok=True)
         raise
-    return final
 
 
 def convert(

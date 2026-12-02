@@ -751,24 +751,35 @@ class ChecksumPolicyTests(unittest.TestCase):
 
         return _run([_record()], _gate(), digest=(_NEW, "256"), perform=perform, dry_run=dry_run)
 
-    def test_checksum_mismatch_removes_the_record(self) -> None:
-        done = self._failing(DownloadError(f"checksum mismatch for img.qcow2: got {_OTHER} expected {_NEW}"))
+    def test_checksum_mismatch_keeps_the_record(self) -> None:
+        done = self._failing(
+            DownloadError(
+                f"downloaded image checksum mismatch for img.qcow2: "
+                f"got {_OTHER} expected {_NEW}"
+            )
+        )
         self.assertEqual(done.code, 1)
-        self.assertIsNone(done.digests[910])
+        self.assertEqual(done.digests[910], _OLD)
         self.assertIn("did not match its published checksum", done.out)
+        self.assertIn("local bytes", done.out)
         self.assertIn("No changes to your existing disk image were made.", done.out)
-        self.assertIn("It was removed from automated updates.", done.out)
+        self.assertIn("Enrollment was kept", done.out)
+        self.assertNotIn("removed from automated updates", done.out)
         self.assertIn("checksum mismatch", done.logs["910.log"])
 
     def test_dry_run_mismatch_keeps_the_record(self) -> None:
-        done = self._failing(DownloadError("checksum mismatch for img.qcow2: got a expected b"), dry_run=True)
+        done = self._failing(
+            DownloadError("downloaded image checksum mismatch for img.qcow2: got a expected b"),
+            dry_run=True,
+        )
         self.assertEqual(done.digests[910], _OLD)
         self.assertNotIn("removed from automated updates", done.out)
 
     def test_transient_download_failures_keep_the_record(self) -> None:
         for exc in (
             DownloadError("fetch failed for https://example.test/img.qcow2: HTTP Error 404: Not Found"),
-            DownloadError("could not fetch checksum file"),
+            DownloadError("published checksum file unreadable at https://example.test/CHECKSUM: HTTP 404"),
+            DownloadError("published checksum missing for img.qcow2 in https://example.test/CHECKSUM"),
             RuntimeError("disk swap failed"),
         ):
             with self.subTest(exc=str(exc)):
